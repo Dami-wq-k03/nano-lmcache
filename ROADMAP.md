@@ -747,8 +747,9 @@ to the original dtype. Its tests and architecture notes cover:
 
 Acceptance criteria:
 
-- CPU-runnable tests with a tiny model.
-- The PR reports the numbers above.
+- CPU tests cover the serializer and disk round trip. With local Qwen3-0.6B
+  weights, the benchmark regression test also checks FP16 and BF16 prefix reuse.
+- The [Qwen3-0.6B report](docs/quantized-kv.md) records the measurements above.
 - Docs explain when the error is acceptable and why this is never on by
   default.
 

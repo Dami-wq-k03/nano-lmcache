@@ -593,12 +593,13 @@ against a full recompute on representative inputs and generation lengths.
 Choose acceptance thresholds for that workload before enabling compression;
 there is no universal safe error threshold. A small logit change can change
 the highest-scoring token and affect later generated tokens. This is why
-quantization is never the default and why the tiny-model checks do not
-guarantee equivalent generation on other models.
+quantization is opt-in.
 
-The [compression experiment](quantized-kv.md) provides CPU reproduction
-commands, measured sizes and times, separate K/V errors, and the G1
-full-prefill versus lossless/INT8 reuse comparison. Exercise: change the
+The CPU experiment measures size and codec latency on the first 16-token
+Qwen3-0.6B KV chunk. For the full 256-token prefix, it compares restored
+K/V with the original tensors and suffix logits with full recomputation.
+It runs both comparisons with lossless and INT8 storage. See the
+[compression experiment](quantized-kv.md). Exercise: change the
 chunk's token count from 16 to 4 or 32 and predict how scale overhead
 changes the compression ratio before measuring it.
 

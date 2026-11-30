@@ -1,4 +1,4 @@
-"""Measure INT8 serialization and G1 full/lossless/quantized KV reuse."""
+"""Measure serialization of a real prefix KV chunk and disk-backed model reuse."""
 
 import argparse
 import json
@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3Config
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from nano_lmcache.core.prefix_cache import ChunkedPrefixCache
 from nano_lmcache.storage.disk import DiskKVCache
@@ -40,9 +40,7 @@ def median_ms(operation, device, warmup, repeats):
     return statistics.median(samples)
 
 
-def bench_tensor(dtype, args):
-    torch.manual_seed(0)
-    value = torch.randn(28, 2, 8, 16, 128, device=args.device).to(dtype)
+def bench_tensor(value, args):
     serializer = QuantizedTensorSerializer()
     data = serializer.dumps(value)
     restored = serializer.loads(data)
@@ -53,7 +51,7 @@ def bench_tensor(dtype, args):
         "int8_bytes": len(data),
         "raw_over_int8": value.nbytes / len(data),
         "encode_ms": median_ms(
-            lambda: serializer.dumps(value), args.device, args.warmup, args.repeats
+            lambda: serializer.dumps(value), value.device, args.warmup, args.repeats
         ),
         "decode_ms": median_ms(
             lambda: serializer.loads(data), torch.device("cpu"),
@@ -63,35 +61,28 @@ def bench_tensor(dtype, args):
     }
 
 
-def bench_model(dtype, args):
+def bench_checkpoint(dtype, args):
     torch.manual_seed(0)
-    if args.model:
-        model = AutoModelForCausalLM.from_pretrained(
-            args.model, dtype=dtype, local_files_only=True,
-        )
-        tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
-        demo = Path(__file__).resolve().parents[1] / "examples/demo_kv_reuse.py"
-        document = runpy.run_path(str(demo))["DOCUMENT"]
-        warm_ids = tokenizer(document + "Question: what does the plan add?")[
-            "input_ids"
-        ]
-        ids = tokenizer(document + "Question: why do critics object?")["input_ids"]
-        chunk_size = 16
-    else:
-        model = AutoModelForCausalLM.from_config(Qwen3Config(
-            vocab_size=200, hidden_size=32, intermediate_size=64,
-            num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2,
-            head_dim=8, max_position_embeddings=256,
-        )).to(dtype=dtype)
-        warm_ids = list(range(1, 13)) + [50, 51]
-        ids = list(range(1, 13)) + [90, 91, 92]
-        chunk_size = 4
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model, dtype=dtype, local_files_only=True,
+    )
+    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+    demo = Path(__file__).resolve().parents[1] / "examples/demo_kv_reuse.py"
+    document = runpy.run_path(str(demo))["DOCUMENT"]
+    warm_ids = tokenizer(document + "Question: what does the plan add?")[
+        "input_ids"
+    ]
+    ids = tokenizer(document + "Question: why do critics object?")["input_ids"]
+    chunk_size = 16
     model = model.to(args.device).eval()
     with torch.no_grad():
         full = model(torch.tensor([ids], device=args.device)).logits
     source = ChunkedPrefixCache(chunk_size=chunk_size, namespace="g5")
     run_with_prefix_cache(model, source, warm_ids)
     match = source.lookup(ids)
+    if not match.values:
+        raise ValueError("The prompts must share at least one complete KV chunk")
+    tensor_report = bench_tensor(match.values[0], args)
     kv = torch.stack(match.values).cpu()
     report = {"prompt_tokens": len(ids), "cached_tokens": match.matched_tokens}
     for name, serializer in (
@@ -120,13 +111,13 @@ def bench_model(dtype, args):
             "K_error": errors(decoded[:, :, 0], kv[:, :, 0]),
             "V_error": errors(decoded[:, :, 1], kv[:, :, 1]),
         }
-    return report
+    return {"dtype": str(dtype), "tensor": tensor_report, "model": report}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default="Qwen3-0.6B")
     parser.add_argument("--device", type=torch.device, default=torch.device("cpu"))
-    parser.add_argument("--model", help="Local HuggingFace model; default: tiny Qwen3")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=30)
     parser.add_argument("--threads", type=int, default=1)
@@ -136,14 +127,11 @@ def main():
         "torch": torch.__version__, "device": str(args.device),
         "gpu": torch.cuda.get_device_name(args.device)
         if args.device.type == "cuda" else None,
-        "model": args.model or "tiny Qwen3 (random seed 0)",
+        "model": args.model,
         "threads": args.threads, "warmup": args.warmup, "repeats": args.repeats,
     }))
     for dtype in (torch.float16, torch.bfloat16):
-        print(json.dumps({
-            "dtype": str(dtype), "tensor": bench_tensor(dtype, args),
-            "model": bench_model(dtype, args),
-        }), flush=True)
+        print(json.dumps(bench_checkpoint(dtype, args)), flush=True)
 
 
 if __name__ == "__main__":

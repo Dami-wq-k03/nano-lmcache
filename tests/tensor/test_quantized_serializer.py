@@ -1,5 +1,10 @@
 import io
+import json
+import os
 import pickle
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -22,7 +27,7 @@ DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
 @pytest.mark.parametrize("device", DEVICES)
 def test_round_trip(dtype, device):
     torch.manual_seed(0)
-    original = torch.randn(3, 2, 2, 16, 128, device=device).to(dtype)
+    original = torch.randn(3, 2, 2, 128, 16, device=device).to(dtype)
     original = original.transpose(-1, -2).requires_grad_()
     before = original.detach().clone()
     serializer = QuantizedTensorSerializer()
@@ -52,15 +57,20 @@ def test_zero_vectors(dtype):
         assert torch.equal(serializer.loads(serializer.dumps(original)), original)
 
 
-def test_payload_is_compact_and_preserves_shape():
-    original = torch.ones(2, 2, 4, 32, 128, dtype=torch.float16)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_payload_is_compact_and_preserves_shape(dtype):
+    original = torch.ones(28, 2, 8, 16, 128, dtype=dtype)
     data = QuantizedTensorSerializer().dumps(original)
     payload = torch.load(io.BytesIO(data), weights_only=True)
     assert payload["values"].dtype == torch.int8
     assert payload["values"].shape == original.shape
     assert payload["scales"].dtype == torch.float32
     assert payload["scales"].shape == (*original.shape[:-2], 1, original.shape[-1])
-    assert len(data) < original.nbytes * 0.6
+    # Each group of 16 tokens occupies 16 INT8 bytes plus one FP32 scale.
+    packed_bytes = payload["values"].nbytes + payload["scales"].nbytes
+    assert packed_bytes == original.nbytes * 20 // 32
+    assert packed_bytes <= len(data) < original.nbytes
+    assert original.nbytes < len(TensorSerializer().dumps(original))
 
 
 @pytest.mark.parametrize("value", ["not a tensor", torch.ones(2, dtype=torch.int64)])
@@ -76,40 +86,71 @@ def test_restricted_loading():
         QuantizedTensorSerializer().loads(buffer.getvalue())
 
 
-@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "serializer", [TensorSerializer(), QuantizedTensorSerializer()]
+)
+def test_disk_prefix_round_trip(tmp_path, serializer):
+    def open_cache():
+        return ChunkedPrefixCache(
+            chunk_size=16, namespace="test",
+            storage=DiskKVCache(tmp_path, serializer=serializer),
+        )
+
+    shared = list(range(32))
+    generator = torch.Generator().manual_seed(0)
+    chunks = [torch.randn(2, 2, 2, 16, 8, generator=generator) for _ in range(2)]
+    open_cache().store(shared + [50], chunks)
+    match = open_cache().lookup(shared + [90])
+    assert match.matched_tokens == len(shared)
+    for restored, original in zip(match.values, chunks, strict=True):
+        if isinstance(serializer, TensorSerializer):
+            assert torch.equal(restored, original)
+        else:
+            error = (restored - original).abs()
+            assert error.max() > 0
+            half_step = original.abs().amax(dim=-2, keepdim=True) / 254
+            assert torch.all(error <= half_step + 1e-6)
+
+
 @pytest.mark.parametrize("device", DEVICES)
-def test_g1_disk_reuse_matches_full_prefill(tmp_path, dtype, device):
-    transformers = pytest.importorskip("transformers")
-    from nano_lmcache.tensor.hf import run_with_prefix_cache
+def test_qwen3_checkpoint_quantized_reuse(device):
+    pytest.importorskip("transformers")
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
-    torch.manual_seed(0)
-    model = transformers.AutoModelForCausalLM.from_config(
-        transformers.Qwen3Config(
-            vocab_size=200, hidden_size=32, intermediate_size=64,
-            num_hidden_layers=3, num_attention_heads=4,
-            num_key_value_heads=2, head_dim=8, max_position_embeddings=256,
-        )
-    ).to(device=device, dtype=dtype).eval()
-    shared = list(range(1, 13))
-    prompt = shared + [90, 91, 92]
-    with torch.no_grad():
-        expected = model(torch.tensor([prompt], device=device)).logits[:, 12:].float()
+    model = os.environ.get("NANO_LMCACHE_TEST_MODEL")
+    if model is None:
+        try:
+            model = snapshot_download(
+                "Qwen/Qwen3-0.6B", revision="c1899de289a04d12100db370d81485cdf75e47ca",
+                local_files_only=True,
+            )
+        except LocalEntryNotFoundError:
+            pytest.skip("set NANO_LMCACHE_TEST_MODEL to local Qwen3-0.6B weights")
 
-    for serializer in (TensorSerializer(), QuantizedTensorSerializer()):
-        directory = tmp_path / type(serializer).__name__
-        cache = ChunkedPrefixCache(
-            chunk_size=4, namespace="tiny",
-            storage=DiskKVCache(directory, serializer=serializer),
-        )
-        run_with_prefix_cache(model, cache, shared + [50, 51])
-        cache = ChunkedPrefixCache(
-            chunk_size=4, namespace="tiny",
-            storage=DiskKVCache(directory, serializer=serializer),
-        )
-        result = run_with_prefix_cache(model, cache, prompt)
-        assert result.matched_tokens == 12
-        assert result.computed_tokens == 3
-        error = result.logits.float() - expected
-        assert error.abs().max() < 0.01
-        assert error.norm() / expected.norm() < 0.02
-        assert torch.equal(result.logits.argmax(-1), expected.argmax(-1))
+    script = Path(__file__).resolve().parents[2] / "benchmarks/bench_quantized_kv.py"
+    output = subprocess.check_output([
+        sys.executable, str(script), "--model", model, "--device", device,
+        "--warmup", "0", "--repeats", "1",
+    ], text=True)
+    environment, *records = map(json.loads, output.splitlines())
+    assert environment["device"] == device
+    dtypes = [record["dtype"] for record in records]
+    assert dtypes == ["torch.float16", "torch.bfloat16"]
+    for record in records:
+        chunk = record["tensor"]
+        assert chunk["shape"] == [28, 2, 8, 16, 128]
+        assert chunk["int8_bytes"] < chunk["raw_bytes"] < chunk["lossless_bytes"]
+        assert 0 < chunk["relative_l2"] < 0.015
+
+        report = record["model"]
+        assert (report["prompt_tokens"], report["cached_tokens"]) == (267, 256)
+        for field in ("K_error", "V_error"):
+            assert report["B_lossless"][field] == {"max_abs": 0.0, "relative_l2": 0.0}
+            assert 0 < report["C_int8"][field]["relative_l2"] < 0.015
+        for reuse in (report["B_lossless"], report["C_int8"]):
+            assert reuse["greedy_positions"] == 11
+            # Allow low-precision variation across devices on this fixed prompt.
+            assert reuse["logits_vs_A"]["relative_l2"] < 0.05
+            assert 9 <= reuse["greedy_matches"] <= 11
+            assert reuse["next_token_match"]
