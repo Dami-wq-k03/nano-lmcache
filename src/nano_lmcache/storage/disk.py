@@ -181,12 +181,7 @@ class DiskKVCache:
     ) -> bool:
         """Store if admitted; return False without replacing a rejected file."""
         with self._lock:
-            # Encode before changing the index, so a payload that cannot be
-            # stored never evicts an entry. Keeping serializer calls in the
-            # backend lock also supports stateful custom serializers.
             payload = self._serializer.dumps(value)
-
-            # Overwrites keep their original parent.
             if key in self._index:
                 parent_key = self._index.parent_of(key)
             header = _encode_header(key, parent_key, payload)
@@ -196,7 +191,6 @@ class DiskKVCache:
             if not decision.admitted:
                 return False
 
-            # Victims are leaves, so interrupted deletion cannot orphan files.
             for victim in decision.evicted:
                 self._path(victim).unlink(missing_ok=True)
             self._write_atomically(self._path(key), header, payload)
@@ -276,7 +270,6 @@ class DiskKVCache:
         for temp in self._directory.glob(f"*{TEMP_SUFFIX}"):
             temp.unlink(missing_ok=True)
 
-        # key -> (parent_key, last-used time, complete file size)
         found: dict[str, tuple[str | None, int, int]] = {}
         for path in self._directory.glob(f"*{ENTRY_SUFFIX}"):
             try:
@@ -286,8 +279,6 @@ class DiskKVCache:
                 continue
             key = header["key"]
             assert isinstance(key, str)
-            # A file must live at the path its own key hashes to; anything
-            # else is a stray copy that the cache would never find or delete.
             if path != self._path(key):
                 path.unlink(missing_ok=True)
                 continue
@@ -321,12 +312,9 @@ class DiskKVCache:
 
         for key in restorable:
             self._index.restore(key, found[key][0], size_bytes=found[key][2])
-        # Restore recency without replaying hits.  LFU intentionally starts
-        # every recovered key at frequency 1; mtimes only restore tie order.
         for key in sorted(restorable, key=lambda k: found[k][1]):
             self._index.restore_access(key, found[key][1])
 
-        # Anything not restorable has a missing ancestor: unreachable.
         for key in found.keys() - set(restorable):
             self._path(key).unlink(missing_ok=True)
 
