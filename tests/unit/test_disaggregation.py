@@ -93,6 +93,18 @@ def test_disaggregation_removes_stall_but_adds_transfer():
     assert split["long"][0] > colocated["long"][0]  # TTFT includes KV transfer
 
 
+def test_handoffs_run_in_kv_arrival_order_not_prefill_order():
+    # The short prompt is prefilled after the long one, but its KV transfer
+    # is tiny and finishes first; decoding must not wait for the long one.
+    long = Request("long", arrival_ms=0, prompt_tokens=4000, output_tokens=2)
+    short = Request("short", arrival_ms=0, prompt_tokens=1, output_tokens=2)
+
+    times = timeline([long, short], disaggregated=True)
+
+    assert times["short"] == pytest.approx([2000.55, 2020.55])
+    assert times["long"] == pytest.approx([2200.0, 2220.0])
+
+
 def test_every_request_gets_all_tokens_in_order():
     requests = [Request(f"r{i}", i * 7.0, 50 + 30 * i, 1 + i % 4) for i in range(12)]
     for disaggregated in (False, True):
