@@ -28,6 +28,10 @@ jobs:
       - name: Type check
         run: uv run --locked --no-group nanovllm mypy src/nano_lmcache
 
+      - name: Check local Markdown links
+        # Stdlib-only; no torch, vLLM, model weights, or network.
+        run: uv run --locked --no-group nanovllm python tools/check_markdown_links.py
+
       - name: Test
         run: uv run --locked --no-group nanovllm pytest
 
