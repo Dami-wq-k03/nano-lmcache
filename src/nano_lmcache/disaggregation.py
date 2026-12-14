@@ -144,6 +144,10 @@ def timeline(
             free = max(free, r.arrival_ms) + r.prompt_tokens * prefill_ms
             ready.append((free + r.prompt_tokens * transfer_ms, r))
         waiting = []
+        # Claim handoffs in KV arrival order: a later, shorter prompt can
+        # finish its transfer before an earlier, longer one. The stable
+        # sort keeps prefill order for ties.
+        ready.sort(key=lambda entry: entry[0])
 
     running: list[Request] = []
     ready_index = 0
