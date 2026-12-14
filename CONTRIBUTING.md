@@ -43,6 +43,7 @@ uv sync --locked --no-group nanovllm
 uv run --locked --no-group nanovllm pytest
 uv run --locked --no-group nanovllm ruff check .
 uv run --locked --no-group nanovllm mypy src/nano_lmcache
+uv run --locked --no-group nanovllm python tools/check_markdown_links.py
 uv sync --locked --group tensor-test --no-group nanovllm
 uv run --locked --group tensor-test --no-group nanovllm pytest -m "torch and not gpu"
 ```
